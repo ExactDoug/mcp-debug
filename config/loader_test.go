@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -307,15 +308,10 @@ func TestGetProxySettings(t *testing.T) {
 }
 
 func TestLoadConfigMissingFile(t *testing.T) {
-	cfg, err := LoadConfig("/tmp/nonexistent-mcp-debug-test-config.yaml")
-	if err != nil {
-		t.Fatalf("expected no error for missing config, got: %v", err)
-	}
-	if cfg == nil {
-		t.Fatal("expected non-nil config")
-	}
-	if len(cfg.Servers) != 0 {
-		t.Errorf("expected 0 servers, got %d", len(cfg.Servers))
+	missing := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+	cfg, err := LoadConfig(missing)
+	if err == nil {
+		t.Fatalf("expected an error for a missing config file, got config: %+v", cfg)
 	}
 }
 

@@ -194,17 +194,13 @@ func runDynamicProxyWithManagement(configPath, recordFile string) error {
 		cfg = &config.ProxyConfig{}
 	} else {
 		log.Printf("Loading configuration from: %s", configPath)
-		_, statErr := os.Stat(configPath)
-		configMissing := os.IsNotExist(statErr)
 
+		// A missing or unreadable file is an error: an explicit --config typo or a
+		// discovered file that vanished must not start an unconfigured proxy.
 		var err error
 		cfg, err = config.LoadConfig(configPath)
 		if err != nil {
 			return fmt.Errorf("failed to load configuration: %w", err)
-		}
-
-		if configMissing {
-			log.Printf("WARNING: Config file not found: %s — starting with no servers (use server_add to add servers dynamically)", configPath)
 		}
 	}
 	log.Printf("Configuration loaded: %d servers configured", len(cfg.Servers))
@@ -234,97 +230,39 @@ func runDynamicProxyWithManagement(configPath, recordFile string) error {
 	return wrapper.Start()
 }
 
-// discoverConfigFile auto-discovers the config file in the current directory.
-// Priority: .mcp-debug.yaml → config.yaml (with migration to .mcp-debug.yaml).
-// Returns the resolved path, or "" if no config found (starts with empty config).
+// discoverConfigFile looks for .mcp-debug.yaml in the current directory.
+// It is strictly read-only: it never renames, moves, or writes any file.
+// A legacy config.yaml is never loaded or migrated automatically, because it may
+// belong to another application; it is only mentioned in the log.
+// Returns an absolute path, or "" if no config was found (start with empty config).
 func discoverConfigFile() string {
 	const newName = ".mcp-debug.yaml"
 	const legacyName = "config.yaml"
 
-	newExists := fileExists(newName)
-	legacyExists := fileExists(legacyName)
-
-	// Case 1: .mcp-debug.yaml exists — use it
-	if newExists && !legacyExists {
-		log.Printf("Auto-discovered config: %s", newName)
-		return newName
-	}
-
-	// Case 2: Only legacy config.yaml exists — validate and migrate
-	if legacyExists && !newExists {
-		if isValidMCPDebugConfig(legacyName) {
-			if err := os.Rename(legacyName, newName); err != nil {
-				log.Printf("WARNING: Found %s but failed to rename to %s: %v", legacyName, newName, err)
-				log.Printf("Using %s as-is", legacyName)
-				return legacyName
-			}
-			log.Printf("Migrated %s → %s", legacyName, newName)
-			return newName
+	if fileExists(newName) {
+		resolved := newName
+		if abs, err := filepath.Abs(newName); err == nil {
+			resolved = abs
 		}
-		// config.yaml exists but isn't a valid mcp-debug config — ignore it
-		log.Printf("Found %s but it is not a valid mcp-debug config — ignoring", legacyName)
-		return ""
-	}
-
-	// Case 3: Both files exist — check if identical
-	if newExists && legacyExists {
-		if filesIdentical(newName, legacyName) {
-			// Safe to remove the legacy file — rename to .bak for safety
-			bakName := legacyName + ".bak"
-			if err := os.Rename(legacyName, bakName); err != nil {
-				log.Printf("WARNING: Could not rename duplicate %s to %s: %v", legacyName, bakName, err)
-			} else {
-				log.Printf("Both %s and %s exist and are identical — renamed legacy to %s", newName, legacyName, bakName)
-			}
-			return newName
+		log.Printf("Auto-discovered config: %s", resolved)
+		if fileExists(legacyName) {
+			log.Printf("Note: %s also exists in this directory and is ignored (not modified)", legacyName)
 		}
-		// Files differ — warn user
-		log.Printf("WARNING: Both %s and %s exist with different contents — please resolve this conflict", newName, legacyName)
-		log.Printf("Using %s (preferred)", newName)
-		return newName
+		return resolved
 	}
 
-	// Case 4: Neither file exists — start with empty config
+	if fileExists(legacyName) {
+		log.Printf("Found %s but it is not auto-loaded; pass --config %s or rename it to %s yourself (no files were changed)", legacyName, legacyName, newName)
+	}
+
 	log.Printf("No config file found — starting with no servers (use server_add to add servers dynamically)")
 	return ""
-}
-
-// isValidMCPDebugConfig checks if a YAML file is a valid mcp-debug proxy config.
-// Returns true if it parses and contains at least one recognized mcp-debug top-level key
-// (servers, proxy, or dashboard). This prevents migrating unrelated config.yaml files.
-func isValidMCPDebugConfig(path string) bool {
-	cfg, err := config.LoadConfig(path)
-	if err != nil {
-		return false
-	}
-	// Must have at least one recognized mcp-debug field populated
-	return len(cfg.Servers) > 0 || cfg.Proxy.MaxRetries > 0 ||
-		cfg.Proxy.HealthCheckInterval != "" || cfg.Proxy.ConnectionTimeout != "" ||
-		cfg.Dashboard.Port > 0 || cfg.Dashboard.PortRange > 0
 }
 
 // fileExists returns true if the path exists and is a regular file.
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
-}
-
-// filesIdentical returns true if two files have identical contents.
-func filesIdentical(a, b string) bool {
-	dataA, errA := os.ReadFile(a)
-	dataB, errB := os.ReadFile(b)
-	if errA != nil || errB != nil {
-		return false
-	}
-	if len(dataA) != len(dataB) {
-		return false
-	}
-	for i := range dataA {
-		if dataA[i] != dataB[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // runProxyServer runs the MCP proxy server with the given configuration
@@ -430,9 +368,11 @@ func printUsage() {
     This MCP server can run in multiple modes:
     
     1. PROXY MODE (recommended):
-       %s --proxy --config /path/to/config.yaml [--record session.jsonl]
+       %s --proxy [--config /path/to/config.yaml] [--record session.jsonl]
        
        Connects to multiple MCP servers and exposes their tools with prefixes.
+       If --config is omitted, .mcp-debug.yaml in the working directory is used
+       when present (files are never renamed or modified).
        Optional recording creates playback files.
        
     2. STANDALONE MODE:
