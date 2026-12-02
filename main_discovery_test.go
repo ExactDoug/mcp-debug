@@ -6,6 +6,8 @@ import (
 	"testing"
 )
 
+// These tests change the process working directory; do not use t.Parallel() here.
+
 func chdirTemp(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -85,5 +87,45 @@ func TestDiscoverNoFiles(t *testing.T) {
 	chdirTemp(t)
 	if got := discoverConfigFile(); got != "" {
 		t.Fatalf("expected empty result, got %q", got)
+	}
+}
+
+func TestDiscoverIgnoresSymlink(t *testing.T) {
+	dir := chdirTemp(t)
+	target := filepath.Join(dir, "real.yaml")
+	write(t, target, "servers: []\n")
+	if err := os.Symlink(target, ".mcp-debug.yaml"); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if got := discoverConfigFile(); got != "" {
+		t.Fatalf("symlinked config must be ignored, got %q", got)
+	}
+}
+
+func TestDiscoverIgnoresDirectory(t *testing.T) {
+	chdirTemp(t)
+	if err := os.Mkdir(".mcp-debug.yaml", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := discoverConfigFile(); got != "" {
+		t.Fatalf("directory must be ignored, got %q", got)
+	}
+}
+
+func TestResolveConfigPathRequiresOptIn(t *testing.T) {
+	chdirTemp(t)
+	write(t, ".mcp-debug.yaml", "servers: []\n")
+
+	if got := resolveConfigPath("", false); got != "" {
+		t.Fatalf("cwd config must not load without opt-in, got %q", got)
+	}
+	if got := resolveConfigPath("", true); filepath.Base(got) != ".mcp-debug.yaml" {
+		t.Fatalf("opt-in should discover the config, got %q", got)
+	}
+	if got := resolveConfigPath("/x/explicit.yaml", false); got != "/x/explicit.yaml" {
+		t.Fatalf("explicit path must win, got %q", got)
+	}
+	if got := resolveConfigPath("/x/explicit.yaml", true); got != "/x/explicit.yaml" {
+		t.Fatalf("explicit path must win over discovery, got %q", got)
 	}
 }
