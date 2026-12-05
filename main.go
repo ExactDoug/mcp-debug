@@ -122,8 +122,9 @@ func main() {
 			os.Exit(1)
 		}
 
-		// Use dynamic proxy with management tools
-		if err := runDynamicProxyWithManagement(resolvedConfig, *recordFile); err != nil {
+		// Use dynamic proxy with management tools. A discovered config (no explicit --config)
+		// is loaded without following symlinks to close the check-then-read gap.
+		if err := runDynamicProxy(resolvedConfig, *recordFile, *configPath == ""); err != nil {
 			log.Fatalf("Dynamic proxy server failed: %v", err)
 		}
 		return
@@ -197,8 +198,16 @@ func helloHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	return mcp.NewToolResultText(fmt.Sprintf("Hello, %s!", name)), nil
 }
 
-// runDynamicProxyWithManagement runs the proxy with dynamic management tools
+// runDynamicProxyWithManagement runs the proxy with dynamic management tools,
+// loading configPath the normal way (symlinks followed, as for an explicit --config).
 func runDynamicProxyWithManagement(configPath, recordFile string) error {
+	return runDynamicProxy(configPath, recordFile, false)
+}
+
+// runDynamicProxy runs the proxy with dynamic management tools. When noFollow is
+// true (auto-discovered config) the file is opened once and rejected if it is a
+// symlink or was swapped after discovery.
+func runDynamicProxy(configPath, recordFile string, noFollow bool) error {
 	ctx := context.Background()
 
 	// Load configuration
@@ -212,7 +221,11 @@ func runDynamicProxyWithManagement(configPath, recordFile string) error {
 		// A missing or unreadable file is an error: an explicit --config typo or a
 		// discovered file that vanished must not start an unconfigured proxy.
 		var err error
-		cfg, err = config.LoadConfig(configPath)
+		if noFollow {
+			cfg, err = config.LoadConfigNoFollow(configPath)
+		} else {
+			cfg, err = config.LoadConfig(configPath)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to load configuration: %w", err)
 		}
