@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -303,6 +304,14 @@ func TestGetProxySettings(t *testing.T) {
 
 	if settings.MaxRetries != 3 {
 		t.Errorf("expected default maxRetries 3, got %d", settings.MaxRetries)
+	}
+}
+
+func TestLoadConfigMissingFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+	cfg, err := LoadConfig(missing)
+	if err == nil {
+		t.Fatalf("expected an error for a missing config file, got config: %+v", cfg)
 	}
 }
 

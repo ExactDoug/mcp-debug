@@ -71,13 +71,18 @@ func main() {
 	var (
 		proxyMode      = flag.Bool("proxy", false, "Run in proxy mode")
 		dynamicMode    = flag.Bool("dynamic", false, "Run in dynamic proxy mode (true dynamic tool registration)")
-		configPath     = flag.String("config", "", "Path to configuration file (required for proxy mode)")
+		configPath     = flag.String("config", "", "Path to configuration file")
+		discoverConfig = flag.Bool("discover-config", false, "When --config is omitted, load .mcp-debug.yaml from the working directory (opt-in; only use in directories you trust). Proxy/dynamic mode requires either --config or --discover-config")
 		logFile        = flag.String("log", "", "Log file path (defaults to /tmp/mcp-proxy.log for stdio mode)")
 		recordFile     = flag.String("record", "", "Record JSON-RPC traffic to file for playback")
 		playbackClient = flag.String("playback-client", "", "Act as MCP client replaying recorded session file")
 		playbackServer = flag.String("playback-server", "", "Act as MCP server replaying recorded responses")
 	)
 	flag.Parse()
+
+	if *discoverConfig && !*proxyMode && !*dynamicMode {
+		fmt.Fprintln(os.Stderr, "Warning: --discover-config only applies with --proxy or --dynamic; ignoring it")
+	}
 	
 	// Handle playback modes
 	if *playbackClient != "" {
@@ -96,20 +101,30 @@ func main() {
 	
 	// Handle proxy modes
 	if *proxyMode || *dynamicMode {
-		if *configPath == "" {
-			fmt.Fprintln(os.Stderr, "Error: --config is required when using --proxy or --dynamic mode")
-			fmt.Fprintln(os.Stderr, "Usage: mcp-server --dynamic --config /path/to/config.yaml")
+		// Fail fast on stderr: a client entry that forgot its config must not look healthy with zero tools
+		if *configPath == "" && !*discoverConfig {
+			fmt.Fprintln(os.Stderr, "Error: proxy mode requires --config <path>, or --discover-config to load .mcp-debug.yaml from the working directory")
 			os.Exit(1)
 		}
-		
-		// Set up file logging for stdio mode
+
+		// Set up file logging for stdio mode (before auto-discovery so messages go to log)
 		if err := setupLogging(*logFile); err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to setup logging: %v\n", err)
 			os.Exit(1)
 		}
-		
-		// Use dynamic proxy with management tools
-		if err := runDynamicProxyWithManagement(*configPath, *recordFile); err != nil {
+
+		// Resolve config path: explicit --config takes priority; cwd discovery only with --discover-config
+		resolvedConfig := resolveConfigPath(*configPath, *discoverConfig)
+
+		// Explicit discovery that finds nothing must not look healthy with zero tools
+		if resolvedConfig == "" && *configPath == "" {
+			fmt.Fprintln(os.Stderr, "Error: --discover-config found no .mcp-debug.yaml in the working directory; pass --config <path> or run from a directory that contains one")
+			os.Exit(1)
+		}
+
+		// Use dynamic proxy with management tools. A discovered config (no explicit --config)
+		// is loaded without following symlinks to close the check-then-read gap.
+		if err := runDynamicProxy(resolvedConfig, *recordFile, *configPath == ""); err != nil {
 			log.Fatalf("Dynamic proxy server failed: %v", err)
 		}
 		return
@@ -183,17 +198,38 @@ func helloHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	return mcp.NewToolResultText(fmt.Sprintf("Hello, %s!", name)), nil
 }
 
-// runDynamicProxyWithManagement runs the proxy with dynamic management tools
+// runDynamicProxyWithManagement runs the proxy with dynamic management tools,
+// loading configPath the normal way (symlinks followed, as for an explicit --config).
 func runDynamicProxyWithManagement(configPath, recordFile string) error {
+	return runDynamicProxy(configPath, recordFile, false)
+}
+
+// runDynamicProxy runs the proxy with dynamic management tools. When noFollow is
+// true (auto-discovered config) the file is opened once and rejected if it is a
+// symlink or was swapped after discovery.
+func runDynamicProxy(configPath, recordFile string, noFollow bool) error {
 	ctx := context.Background()
 
 	// Load configuration
-	log.Printf("Loading configuration from: %s", configPath)
-	cfg, err := config.LoadConfig(configPath)
-	if err != nil {
-		return fmt.Errorf("failed to load configuration: %w", err)
-	}
+	var cfg *config.ProxyConfig
+	if configPath == "" {
+		// No config file (auto-discovery found nothing) — use empty config
+		cfg = &config.ProxyConfig{}
+	} else {
+		log.Printf("Loading configuration from: %s", configPath)
 
+		// A missing or unreadable file is an error: an explicit --config typo or a
+		// discovered file that vanished must not start an unconfigured proxy.
+		var err error
+		if noFollow {
+			cfg, err = config.LoadConfigNoFollow(configPath)
+		} else {
+			cfg, err = config.LoadConfig(configPath)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to load configuration: %w", err)
+		}
+	}
 	log.Printf("Configuration loaded: %d servers configured", len(cfg.Servers))
 
 	// Create dynamic wrapper (uses mark3labs/mcp-go which works with stdio)
@@ -219,6 +255,57 @@ func runDynamicProxyWithManagement(configPath, recordFile string) error {
 
 	// Start the server
 	return wrapper.Start()
+}
+
+// resolveConfigPath picks the config file. An explicit path always wins. Without one,
+// the working directory is searched only when discover is true: a .mcp-debug.yaml
+// defines commands the proxy launches, so it must never be trusted implicitly from a
+// directory the MCP client happened to start in.
+func resolveConfigPath(explicit string, discover bool) string {
+	if explicit != "" {
+		return explicit
+	}
+	if !discover {
+		log.Printf("No --config given and --discover-config not set — starting with no servers (use server_add to add servers dynamically)")
+		return ""
+	}
+	return discoverConfigFile()
+}
+
+// discoverConfigFile looks for .mcp-debug.yaml in the current directory.
+// It is strictly read-only: it never renames, moves, or writes any file.
+// A legacy config.yaml is never loaded or migrated automatically, because it may
+// belong to another application; it is only mentioned in the log.
+// Symlinks and non-regular files are ignored.
+// Returns an absolute path, or "" if no config was found (start with empty config).
+func discoverConfigFile() string {
+	const newName = ".mcp-debug.yaml"
+	const legacyName = "config.yaml"
+
+	if fileExists(newName) {
+		resolved := newName
+		if abs, err := filepath.Abs(newName); err == nil {
+			resolved = abs
+		}
+		log.Printf("Auto-discovered config: %s", resolved)
+		if fileExists(legacyName) {
+			log.Printf("Note: %s also exists in this directory and is ignored (not modified)", legacyName)
+		}
+		return resolved
+	}
+
+	if fileExists(legacyName) {
+		log.Printf("Found %s but it is not auto-loaded; pass --config %s or rename it to %s yourself (no files were changed)", legacyName, legacyName, newName)
+	}
+
+	log.Printf("No config file found — starting with no servers (use server_add to add servers dynamically)")
+	return ""
+}
+
+// fileExists returns true if the path is a regular file. Symlinks are not followed.
+func fileExists(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // runProxyServer runs the MCP proxy server with the given configuration
@@ -324,9 +411,12 @@ func printUsage() {
     This MCP server can run in multiple modes:
     
     1. PROXY MODE (recommended):
-       %s --proxy --config /path/to/config.yaml [--record session.jsonl]
+       %s --proxy (--config /path/to/config.yaml | --discover-config) [--record session.jsonl]
        
        Connects to multiple MCP servers and exposes their tools with prefixes.
+       Either --config or --discover-config is required. --discover-config loads
+       .mcp-debug.yaml from the working directory when present (only use it in
+       directories you trust; files are never renamed or modified).
        Optional recording creates playback files.
        
     2. STANDALONE MODE:
